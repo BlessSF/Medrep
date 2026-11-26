@@ -130,11 +130,13 @@ if ($_SERVER['REQUEST_METHOD'] === 'POST' && ($_POST['action'] ?? '') === 'autos
     $tid = (int)$row['type_id'];
     $st = $conn->query("SELECT t.beginning,
             (SELECT COUNT(*) FROM vouchers WHERE type_id = t.id AND sold_out = 1) AS total_out,
-            (SELECT COUNT(*) FROM vouchers WHERE type_id = t.id AND date_availed IS NOT NULL) AS availed
+            (SELECT COUNT(*) FROM vouchers WHERE type_id = t.id AND date_availed IS NOT NULL) AS availed,
+            (SELECT COUNT(*) FROM vouchers WHERE type_id = t.id AND sold_out = 1 AND date_availed IS NULL) AS pending
         FROM voucher_types t WHERE t.id = $tid")->fetch_assoc();
     $out(['ok' => true, 'value' => $val, 'sold_out' => $so,
           'beginning' => (int)$st['beginning'], 'total_out' => (int)$st['total_out'],
-          'ending' => (int)$st['beginning'] - (int)$st['total_out'], 'availed' => (int)$st['availed']]);
+          'ending' => (int)$st['beginning'] - (int)$st['total_out'], 'availed' => (int)$st['availed'],
+          'pending' => (int)$st['pending']]);
 }
 
 // ------------------------------------------------------------
@@ -227,7 +229,8 @@ if (!empty($_SESSION['vm_flash'])) {
 // ------------------------------------------------------------
 $types = [];
 $tr = $conn->query("SELECT t.id, t.name, t.beginning,
-        (SELECT COUNT(*) FROM vouchers v WHERE v.type_id = t.id AND v.sold_out = 1) AS total_out
+        (SELECT COUNT(*) FROM vouchers v WHERE v.type_id = t.id AND v.sold_out = 1) AS total_out,
+        (SELECT COUNT(*) FROM vouchers v WHERE v.type_id = t.id AND v.date_availed IS NOT NULL) AS total_availed
     FROM voucher_types t ORDER BY t.sort_order, t.id");
 while ($r = $tr->fetch_assoc()) { $types[$r['id']] = $r; }
 
@@ -241,7 +244,15 @@ $per_opts = [20, 50, 80];
 $per      = (int)($_GET['per'] ?? 20);
 if (!in_array($per, $per_opts, true)) $per = 20;
 $q        = trim((string)($_GET['q'] ?? ''));
-$only_out = !empty($_GET['out']);
+// Which rows to show. "Out" = has a customer name, "availed" = has a date availed.
+$show_opts = [
+    'all'     => ['All',             ''],
+    'out'     => ['Given out',       ' AND sold_out = 1'],
+    'availed' => ['Availed',         ' AND date_availed IS NOT NULL'],
+    'pending' => ['Not yet availed', ' AND sold_out = 1 AND date_availed IS NULL'],
+];
+$show = (string)($_GET['show'] ?? (!empty($_GET['out']) ? 'out' : 'all'));   // ?out=1 = old "given out only" links
+if (!isset($show_opts[$show])) $show = 'all';
 $pg       = max(1, (int)($_GET['pg'] ?? 1));
 
 $rows = [];
@@ -250,11 +261,10 @@ $match_rows = 0;      // rows matching the current search/filter
 $availed    = 0;
 if ($cur) {
     $total_rows = (int)$conn->query("SELECT COUNT(*) FROM vouchers WHERE type_id = " . (int)$type_id)->fetch_row()[0];
-    $availed    = (int)$conn->query("SELECT COUNT(*) FROM vouchers WHERE type_id = " . (int)$type_id . " AND date_availed IS NOT NULL")->fetch_row()[0];
+    $availed    = (int)$cur['total_availed'];
 
     // Build the filter with escaped values (no bind_param, so a bad query can never fatal the page).
-    $where = "type_id = " . (int)$type_id;
-    if ($only_out) $where .= " AND sold_out = 1";
+    $where = "type_id = " . (int)$type_id . $show_opts[$show][1];
     if ($q !== '') {
         if (ctype_digit($q)) {
             // A number finds that exact series number (001, 1, 0001 all match series 1).
@@ -281,8 +291,30 @@ $beginning = $cur ? (int)$cur['beginning'] : 0;
 $total_out = $cur ? (int)$cur['total_out'] : 0;
 $ending    = $beginning - $total_out;
 
+// How many rows each filter button would show (for the current voucher).
+$show_counts = ['all' => $total_rows, 'out' => $total_out, 'availed' => $availed, 'pending' => 0];
+if ($cur) {
+    $show_counts['pending'] = (int)$conn->query("SELECT COUNT(*) FROM vouchers WHERE type_id = " . (int)$type_id . $show_opts['pending'][1])->fetch_row()[0];
+}
+
+// Totals across ALL vouchers (top of the page). The "others" ones leave out the current
+// voucher, so auto-save can update the totals without reloading.
+$all_out = 0; $all_beg = 0; $all_av = 0; $others_out = 0; $others_av = 0;
+foreach ($types as $tt) {
+    $all_out += (int)$tt['total_out']; $all_beg += (int)$tt['beginning']; $all_av += (int)$tt['total_availed'];
+    if ($tt['id'] != $type_id) { $others_out += (int)$tt['total_out']; $others_av += (int)$tt['total_availed']; }
+}
+
 function h($v) { return htmlspecialchars((string)$v, ENT_QUOTES, 'UTF-8'); }
 function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
+// The All / Given out / Availed / Not yet availed buttons (admin and cashier).
+function vm_filter_buttons($opts, $show, $counts) { ?>
+        <div class="vfilter" id="showFilter" data-show="<?= h($show) ?>" role="group" aria-label="Show vouchers">
+            <?php foreach ($opts as $key => [$label, $unused]): ?>
+                <button type="button" class="<?= $key === $show ? 'on' : '' ?>" aria-pressed="<?= $key === $show ? 'true' : 'false' ?>" onclick="setShow('<?= $key ?>')"><?= h($label) ?> <b id="n_<?= $key ?>"><?= number_format($counts[$key]) ?></b></button>
+            <?php endforeach; ?>
+        </div>
+<?php }
 ?>
 <?php if ($cashier_view): ?>
 <!DOCTYPE html>
@@ -502,9 +534,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
 <div class="page">
     <?php if ($flash): ?><div class="flash <?= h($flash_type) ?>"><?= h($flash) ?></div><?php endif; ?>
 
-    <?php $all_out = 0; $all_beg = 0; $others_out = 0;
-          foreach ($types as $tt) { $all_out += (int)$tt['total_out']; $all_beg += (int)$tt['beginning']; if ($tt['id'] != $type_id) $others_out += (int)$tt['total_out']; } ?>
-    <div class="vhead" id="vhead" data-others="<?= $others_out ?>" data-beg="<?= $all_beg ?>">
+    <div class="vhead" id="vhead" data-others="<?= $others_out ?>" data-others-av="<?= $others_av ?>" data-beg="<?= $all_beg ?>">
         <div>
             <h1>Voucher Monitoring</h1>
             <p>Track every voucher from stock to customer to redeemed.</p>
@@ -512,6 +542,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
         <div class="head-stats">
             <div class="stat"><b><?= count($types) ?></b><span>Vouchers</span></div>
             <div class="stat"><b id="allOut"><?= number_format($all_out) ?></b><span>Total given out</span></div>
+            <div class="stat"><b id="allAvailed"><?= number_format($all_av) ?></b><span>Total availed</span></div>
             <div class="stat"><b id="allLeft"><?= number_format($all_beg - $all_out) ?></b><span>Total left in stock</span></div>
         </div>
     </div>
@@ -523,7 +554,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
             $pct = $tb > 0 ? min(100, round($to / $tb * 100)) : 0; $isCur = ($t['id'] == $type_id); ?>
             <a class="vcard <?= $isCur ? 'active' : '' ?> <?= $left < 0 ? 'over' : '' ?>" href="?type=<?= (int)$t['id'] ?>">
                 <b><?= h($t['name']) ?></b>
-                <span <?= $isCur ? 'id="vcCount"' : '' ?>><?= $to ?> out &middot; <?= $left ?> left</span>
+                <span <?= $isCur ? 'id="vcCount"' : '' ?>><?= $to ?> out &middot; <?= (int)$t['total_availed'] ?> availed &middot; <?= $left ?> left</span>
                 <i><em style="width:<?= $pct ?>%"></em></i>
             </a>
         <?php endforeach; ?>
@@ -567,7 +598,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
     <div class="panel">
     <div class="toolbar">
         <input type="text" id="q" value="<?= h($q) ?>" placeholder="Search series no., name, note" autocomplete="off" oninput="searchSoon()" onkeydown="if(event.key==='Enter'){event.preventDefault();applyFilters();}">
-        <label><input type="checkbox" id="onlyOut" <?= $only_out ? 'checked' : '' ?> onchange="applyFilters()"> Given out only</label>
+        <?php vm_filter_buttons($show_opts, $show, $show_counts); ?>
         <label>Rows
             <select id="perSel" onchange="applyFilters()">
                 <?php foreach ($per_opts as $o): ?><option value="<?= $o ?>" <?= $o === $per ? 'selected' : '' ?>><?= $o ?></option><?php endforeach; ?>
@@ -603,7 +634,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
             </tbody>
         </table>
         <?php if (!$rows && !$total_rows): ?><div class="empty">No series rows yet. Click <b>Edit voucher</b> and enter the number of vouchers.</div>
-        <?php elseif (!$rows): ?><div class="empty">No vouchers match your search.</div><?php endif; ?>
+        <?php elseif (!$rows): ?><div class="empty">No vouchers match your search or filter.</div><?php endif; ?>
     </div>
 
     <?php if ($total_rows): $from = $match_rows ? $offset + 1 : 0; $to = $offset + count($rows); ?>
@@ -797,6 +828,14 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
         .modal .btn.rmgo { background: #e0364a !important; color: #fff !important; }
         .modal .btn.rmgo:hover { background: #c62839 !important; }
         .modal .btn.rmgo:disabled { background: #f1b9bf !important; cursor: not-allowed; transform: none; }
+        /* All / Given out / Availed / Not yet availed (!important beats the green button rules in assets/style.css) */
+        .main-content .vfilter { display: inline-flex; flex-wrap: wrap; gap: 4px; padding: 4px; background: #fff; border: 1px solid #cfe3d3; border-radius: 10px; }
+        .main-content .vfilter button { display: inline-flex; align-items: center; gap: 7px; background: transparent !important; color: #1b5e20 !important; border-radius: 7px !important;
+                                        padding: 7px 12px !important; font-size: 13px !important; font-weight: 700 !important; box-shadow: none !important; transform: none !important; }
+        .main-content .vfilter button:hover { background: #e6f4e8 !important; }
+        .main-content .vfilter button b { padding: 0 7px; border-radius: 999px; background: #e6f4e8; color: #1b5e20; font-size: 11.5px; }
+        .main-content .vfilter button.on { background: #2e7d32 !important; color: #fff !important; }
+        .main-content .vfilter button.on b { background: #fff; }
         .perpage { font-size: 13px; font-weight: 700; color: #1b5e20; display: inline-flex; align-items: center; gap: 6px; }
         .perpage select { padding: 8px 10px; border: 1px solid #cfe3d3; border-radius: 8px; font-size: 14px; font-weight: 700; color: #1b5e20; background: #fff; }
         .pager { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between; margin: 14px 0 6px; font-size: 13px; color: #1b5e20; }
@@ -874,11 +913,11 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
             <div class="ph-title">Voucher Monitoring</div>
             <div class="ph-sub">Track every voucher from stock to customer to redeemed.</div>
         </div>
-        <div class="ph-stats">
-            <?php $all_out = 0; $all_beg = 0; foreach ($types as $tt) { $all_out += (int)$tt['total_out']; $all_beg += (int)$tt['beginning']; } ?>
+        <div class="ph-stats" id="vhead" data-others="<?= $others_out ?>" data-others-av="<?= $others_av ?>" data-beg="<?= $all_beg ?>">
             <div class="ph-stat"><b><?= count($types) ?></b><span>Vouchers</span></div>
-            <div class="ph-stat"><b><?= $all_out ?></b><span>Given out</span></div>
-            <div class="ph-stat"><b><?= $all_beg - $all_out ?></b><span>Left in stock</span></div>
+            <div class="ph-stat"><b id="allOut"><?= number_format($all_out) ?></b><span>Total given out</span></div>
+            <div class="ph-stat"><b id="allAvailed"><?= number_format($all_av) ?></b><span>Total availed</span></div>
+            <div class="ph-stat"><b id="allLeft"><?= number_format($all_beg - $all_out) ?></b><span>Total left in stock</span></div>
         </div>
     </div>
 
@@ -890,7 +929,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
             $pct = $tb > 0 ? min(100, round($to / $tb * 100)) : 0; ?>
             <a class="tab <?= $t['id'] == $type_id ? 'active' : '' ?> <?= $left < 0 ? 'over' : '' ?>" href="?type=<?= (int)$t['id'] ?>">
                 <span class="tab-top"><i class="fas fa-ticket-alt"></i><span class="tab-name"><?= h($t['name']) ?></span></span>
-                <span class="tab-meta"><b><?= $to ?></b> out &middot; <b><?= $left ?></b> left</span>
+                <span class="tab-meta" <?= $t['id'] == $type_id ? 'id="vcCount"' : '' ?>><b><?= $to ?></b> out &middot; <b><?= (int)$t['total_availed'] ?></b> availed &middot; <b><?= $left ?></b> left</span>
                 <span class="tab-bar"><span style="width:<?= $pct ?>%"></span></span>
             </a>
         <?php endforeach; ?>
@@ -928,7 +967,7 @@ function fmt_date($d) { return $d ? date('F j, Y', strtotime($d)) : ''; }
 
     <div class="toolbar">
         <div class="search"><i class="fas fa-search"></i><input type="text" id="q" value="<?= h($q) ?>" placeholder="Search series no., name, note..." autocomplete="off" oninput="searchSoon()" onkeydown="if(event.key==='Enter'){event.preventDefault();applyFilters();}"></div>
-        <label style="font-size:13px;font-weight:700;color:#1b5e20;"><input type="checkbox" id="onlyOut" <?= $only_out ? 'checked' : '' ?> onchange="applyFilters()"> Show given out only</label>
+        <?php vm_filter_buttons($show_opts, $show, $show_counts); ?>
         <label class="perpage">Show
             <select id="perSel" onchange="applyFilters()">
                 <?php foreach ($per_opts as $o): ?><option value="<?= $o ?>" <?= $o === $per ? 'selected' : '' ?>><?= $o ?></option><?php endforeach; ?>
@@ -1073,9 +1112,19 @@ function saveField(inp, val){
         document.getElementById('c_av').textContent = j.availed;
         document.getElementById('endCard').classList.toggle('neg', j.ending < 0);
         const ub = document.getElementById('usedBar'); if (ub) ub.style.width = (j.beginning > 0 ? Math.min(100, Math.round(j.total_out / j.beginning * 100)) : 0) + '%';
-        const vc = document.getElementById('vcCount'); if (vc) vc.innerHTML = j.total_out + ' out &middot; ' + j.ending + ' left';
+        const vc = document.getElementById('vcCount');
+        if (vc) {
+            const num = n => vc.classList.contains('tab-meta') ? '<b>' + n + '</b>' : n;   // the admin tabs show bold numbers
+            vc.innerHTML = num(j.total_out) + ' out &middot; ' + num(j.availed) + ' availed &middot; ' + num(j.ending) + ' left';
+        }
         const vh = document.getElementById('vhead');
-        if (vh) { const go = (+vh.dataset.others) + (+j.total_out); document.getElementById('allOut').textContent = go.toLocaleString('en-US'); document.getElementById('allLeft').textContent = ((+vh.dataset.beg) - go).toLocaleString('en-US'); }
+        if (vh) {
+            const go = (+vh.dataset.others) + (+j.total_out);
+            document.getElementById('allOut').textContent = go.toLocaleString('en-US');
+            document.getElementById('allAvailed').textContent = ((+vh.dataset.othersAv) + (+j.availed)).toLocaleString('en-US');
+            document.getElementById('allLeft').textContent = ((+vh.dataset.beg) - go).toLocaleString('en-US');
+        }
+        [['n_out', j.total_out], ['n_availed', j.availed], ['n_pending', j.pending]].forEach(([id, n]) => { const el = document.getElementById(id); if (el) el.textContent = n.toLocaleString('en-US'); });
         document.getElementById('endNote').textContent = j.ending < 0 ? 'Over the beginning stock' : 'still available';
         setState('All changes saved');
       })
@@ -1247,11 +1296,13 @@ function buildUrl(pg){
     u.set('per', document.getElementById('perSel').value);
     const q = document.getElementById('q').value.trim();
     if (q) u.set('q', q);
-    if (document.getElementById('onlyOut').checked) u.set('out', '1');
+    const sf = document.getElementById('showFilter');
+    if (sf && sf.dataset.show !== 'all') u.set('show', sf.dataset.show);
     if (pg > 1) u.set('pg', pg);
     return 'voucher_monitoring.php?' + u.toString();
 }
 function applyFilters(){ location.href = buildUrl(1); }
+function setShow(key){ document.getElementById('showFilter').dataset.show = key; applyFilters(); }
 function searchSoon(){ clearTimeout(searchTimer); searchTimer = setTimeout(applyFilters, 600); }
 function goPage(n){ n = parseInt(n, 10); if (!n || n < 1) n = 1; location.href = buildUrl(n); }
 // keep the cursor at the end of the search box after the page reloads
